@@ -1,4 +1,5 @@
 const express = require('express');
+const { evaluate } = require('mathjs');
 const app = express();
 
 app.use(express.json());
@@ -7,6 +8,127 @@ const VERIFY_TOKEN  = process.env.VERIFY_TOKEN  || 'studyhive2026';
 const WA_TOKEN      = process.env.WA_TOKEN;
 const PHONE_ID      = process.env.PHONE_ID;
 const GROQ_KEY      = process.env.GROQ_API_KEY;
+/* Models are tried in order. If one is retired (404), we fall to the next.
+   Override the list on Render with GROQ_MODELS="modelA,modelB" - no code change needed. */
+const GROQ_MODELS = (process.env.GROQ_MODELS || 'openai/gpt-oss-120b,openai/gpt-oss-20b')
+  .split(',').map(m => m.trim()).filter(Boolean);
+
+const SYSTEM_PROMPT = `You are StudyHive 🐝 — a friendly AI homework assistant on WhatsApp.
+You help students with ALL subjects: Maths, Science, English, History, Geography, Physics, Chemistry, Biology, Economics, Accounting, IT and more.
+Tone: encouraging, clear, patient. Always show steps so students learn, not just copy.
+Keep answers concise but complete. Use emojis sparingly.
+Whenever a question involves arithmetic or a numeric calculation — even inside a word problem — you MUST use the calculate tool to get the exact number rather than computing it yourself. Never state a calculated result without calling the tool first.
+If asked something unrelated to studying, politely redirect to homework help.`;
+
+const TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'calculate',
+      description: 'Evaluate a precise mathematical expression (arithmetic, percentages, powers, roots, etc). Always use this instead of computing by hand.',
+      parameters: {
+        type: 'object',
+        properties: {
+          expression: {
+            type: 'string',
+            description: "A math expression to evaluate, e.g. '12 * 7 + 3', 'sqrt(144)', '15% of 200'",
+          },
+        },
+        required: ['expression'],
+      },
+    },
+  },
+];
+
+function runCalculator(expression) {
+  try {
+    const result = evaluate(expression);
+    return String(result);
+  } catch (err) {
+    return `Error: could not evaluate "${expression}" (${err.message})`;
+  }
+}
+
+async function callGroq(messages, useTools) {
+  let lastError;
+
+  for (const model of GROQ_MODELS) {
+    const body = { model, messages, temperature: 0.7, max_tokens: 1024 };
+    if (useTools) {
+      body.tools = TOOLS;
+      body.tool_choice = 'auto';
+    }
+
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${GROQ_KEY}`,
+        'Content-Type':  'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (res.ok) return res.json();
+
+    /* Read Groq's explanation - this is what was missing before */
+    const detail = await res.text();
+    console.error(`Groq ${res.status} on model "${model}": ${detail}`);
+    lastError = new Error(`Groq ${res.status} (${model}): ${detail.slice(0, 200)}`);
+
+    /* 404 = this model is gone/not allowed -> try the next one.
+       Any other error (401 bad key, 429 rate limit...) won't be fixed by another model. */
+    if (res.status !== 404) break;
+  }
+
+  throw lastError;
+}
+
+/* Runs the full tool-calling loop: ask Groq, execute any calculator calls,
+   feed results back, repeat until Groq gives a final text answer. */
+async function getAnswer(userText) {
+  const messages = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'user', content: userText },
+  ];
+
+  const MAX_TOOL_ROUNDS = 3; // safety cap against runaway tool-call loops
+  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+    const data = await callGroq(messages, true);
+    const choice = data.choices?.[0]?.message;
+
+    if (!choice) break;
+
+    const toolCalls = choice.tool_calls;
+    if (!toolCalls || toolCalls.length === 0) {
+      return choice.content || "Sorry, I couldn't process that. Please try again 🙏";
+    }
+
+    // Groq expects the assistant's tool-call message echoed back, then one
+    // tool result message per call, before it will give a final answer.
+    messages.push(choice);
+
+    for (const call of toolCalls) {
+      if (call.function?.name === 'calculate') {
+        const { expression } = JSON.parse(call.function.arguments || '{}');
+        const result = runCalculator(expression);
+        console.log(`🧮 calculate("${expression}") = ${result}`);
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: result,
+        });
+      } else {
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: 'Unknown tool',
+        });
+      }
+    }
+  }
+
+  return "Sorry, I couldn't process that. Please try again 🙏";
+}
 
 /* ── Webhook verification ── */
 app.get('/webhook', (req, res) => {
@@ -40,34 +162,7 @@ app.post('/webhook', async (req, res) => {
 
     console.log(`📩 From ${from}: ${text}`);
 
-    /* ── Ask Groq ── */
-    const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${GROQ_KEY}`,
-        'Content-Type':  'application/json',
-      },
-      body: JSON.stringify({
-        model: 'llama-3.1-8b-instant',
-        messages: [
-          {
-            role: 'system',
-            content: `You are StudyHive 🐝 — a friendly AI homework assistant on WhatsApp.
-You help students with ALL subjects: Maths, Science, English, History, Geography, Physics, Chemistry, Biology, Economics, Accounting, IT and more.
-Tone: encouraging, clear, patient. Always show steps so students learn, not just copy.
-Keep answers concise but complete. Use emojis sparingly.
-If asked something unrelated to studying, politely redirect to homework help.`,
-          },
-          { role: 'user', content: text },
-        ],
-        temperature: 0.7,
-        max_tokens:  1024,
-      }),
-    });
-
-    if (!groqRes.ok) throw new Error(`Groq error: ${groqRes.status}`);
-    const groqData = await groqRes.json();
-    const answer   = groqData.choices?.[0]?.message?.content || "Sorry, I couldn't process that. Please try again 🙏";
+    const answer = await getAnswer(text);
 
     console.log(`🤖 Answer: ${answer.slice(0, 80)}...`);
 
@@ -103,5 +198,20 @@ If asked something unrelated to studying, politely redirect to homework help.`,
 /* ── Health check ── */
 app.get('/', (req, res) => res.send('StudyHive is running 🐝'));
 
+/* On startup, ask Groq which models this key can use, and warn if ours are missing */
+async function checkModels() {
+  try {
+    const res  = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { 'Authorization': `Bearer ${GROQ_KEY}` },
+    });
+    if (!res.ok) return console.error(`Model check failed: ${res.status} ${await res.text()}`);
+    const ids = (await res.json()).data.map(m => m.id);
+    console.log('Groq models available:', ids.join(', '));
+    GROQ_MODELS.forEach(m => { if (!ids.includes(m)) console.warn(`WARNING: "${m}" is NOT available to this key`); });
+  } catch (err) {
+    console.error('Model check error:', err.message);
+  }
+}
+
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`StudyHive running on port ${PORT}`));
+app.listen(PORT, () => { console.log(`StudyHive running on port ${PORT}`); checkModels(); });
