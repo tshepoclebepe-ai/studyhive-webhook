@@ -1,5 +1,9 @@
 const express = require('express');
-const { evaluate } = require('mathjs');
+const { create, all } = require('mathjs');
+
+/* BigNumber mode: numbers are stored as exact decimal digits (up to 64) instead of
+   JavaScript's 64-bit floats, which are only exact up to about 9 quadrillion. */
+const math = create(all, { number: 'BigNumber', precision: 64 });
 const app = express();
 
 app.use(express.json());
@@ -17,7 +21,7 @@ const SYSTEM_PROMPT = `You are StudyHive 🐝 — a friendly AI homework assista
 You help students with ALL subjects: Maths, Science, English, History, Geography, Physics, Chemistry, Biology, Economics, Accounting, IT and more.
 Tone: encouraging, clear, patient. Always show steps so students learn, not just copy.
 Keep answers concise but complete. Use emojis sparingly.
-Whenever a question involves arithmetic or a numeric calculation — even inside a word problem — you MUST use the calculate tool to get the exact number rather than computing it yourself. Never state a calculated result without calling the tool first.
+Whenever a question involves arithmetic or a numeric calculation — even inside a word problem — you MUST use the calculate tool to get the exact number rather than computing it yourself. Never state a calculated result without calling the tool first. When you report a result, copy the tool's digits exactly - never round, shorten or retype them differently.
 If asked something unrelated to studying, politely redirect to homework help.`;
 
 const TOOLS = [
@@ -42,8 +46,10 @@ const TOOLS = [
 
 function runCalculator(expression) {
   try {
-    const result = evaluate(expression);
-    return String(result);
+    const result = math.evaluate(expression);
+    /* round(…, 12) removes tiny leftovers like 0.30000000000000004,
+       and 'fixed' notation stops big numbers turning into 8.88e+17 */
+    return math.format(math.round(result, 12), { notation: 'fixed' });
   } catch (err) {
     return `Error: could not evaluate "${expression}" (${err.message})`;
   }
