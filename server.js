@@ -22,6 +22,7 @@ You help students with ALL subjects: Maths, Science, English, History, Geography
 Tone: encouraging, clear, patient. Always show steps so students learn, not just copy.
 Keep answers concise but complete. Use emojis sparingly.
 Whenever a question involves arithmetic or a numeric calculation — even inside a word problem — you MUST use the calculate tool to get the exact number rather than computing it yourself. Never state a calculated result without calling the tool first. When you report a result, copy the tool's digits exactly - never round, shorten or retype them differently.
+Formatting rules: you are replying inside WhatsApp, which cannot display LaTeX or Markdown. NEVER use \\( \\), \\[ \\], $$, or backslash commands like \\times or \\frac. Write maths in plain text using symbols such as × ÷ ² √ and fractions like 3/4. Use *single asterisks* for bold. Do not use # headings.
 If asked something unrelated to studying, politely redirect to homework help.`;
 
 const TOOLS = [
@@ -87,6 +88,27 @@ async function callGroq(messages, useTools) {
   }
 
   throw lastError;
+}
+
+/* WhatsApp cannot display LaTeX/Markdown maths, so convert it to plain text before sending */
+const SUP = { '0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','-':'⁻','+':'⁺','n':'ⁿ' };
+
+function cleanForWhatsApp(text) {
+  return String(text)
+    .replace(/\{,\}/g, ',')                                        // 987{,}654 -> 987,654
+    .replace(/\\text\{([^{}]*)\}/g, '$1')                          // \text{cm} -> cm
+    .replace(/\\d?frac\{([^{}]*)\}\{([^{}]*)\}/g, '($1/$2)')       // \frac{a}{b} -> (a/b)
+    .replace(/\\sqrt\{([^{}]*)\}/g, '√($1)')                       // \sqrt{x} -> √(x)
+    .replace(/\^\{?(-?[0-9n+]+)\}?/g, (m, p) => [...p].map(c => SUP[c] || c).join('')) // x^{2} -> x²
+    .replace(/\\times/g, '×').replace(/\\div/g, '÷').replace(/\\cdot/g, '·')
+    .replace(/\\pm/g, '±').replace(/\\approx/g, '≈').replace(/\\neq/g, '≠')
+    .replace(/\\leq?(?![a-z])/g, '≤').replace(/\\geq?(?![a-z])/g, '≥')
+    .replace(/\\(?:rightarrow|to)(?![a-z])/g, '→')
+    .replace(/\\[()\[\]]/g, '')                                    // \( \) \[ \] delimiters
+    .replace(/\$\$/g, '')                                          // $$ display-math markers
+    .replace(/\*\*(.+?)\*\*/g, '*$1*')                             // **bold** -> *bold* (WhatsApp style)
+    .replace(/^#{1,6}\s+/gm, '')                                   // "### Heading" -> "Heading"
+    .trim();
 }
 
 /* Runs the full tool-calling loop: ask Groq, execute any calculator calls,
@@ -168,7 +190,7 @@ app.post('/webhook', async (req, res) => {
 
     console.log(`📩 From ${from}: ${text}`);
 
-    const answer = await getAnswer(text);
+    const answer = cleanForWhatsApp(await getAnswer(text));
 
     console.log(`🤖 Answer: ${answer.slice(0, 80)}...`);
 
